@@ -10,12 +10,21 @@ const port = Number(process.env.PORT || 3000);
 const deploymentHost = process.env.VERCEL_ENV === 'production' ? process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL : process.env.VERCEL_URL;
 const canonicalOrigin = process.env.EXAMLINK_ORIGIN || (deploymentHost ? 'https://' + deploymentHost : 'http://localhost:' + port);
 const production = Boolean(process.env.VERCEL);
+const originByHost = new Map();
+if (process.env.VERCEL_ENV === 'production') {
+  for (const alias of (process.env.EXAMLINK_ORIGIN_ALIASES || '').split(',').map(value=>value.trim()).filter(Boolean)) {
+    const url = new URL(alias);
+    if (url.protocol !== 'https:' || url.origin !== alias) throw new Error('Set EXAMLINK_ORIGIN_ALIASES to comma-separated HTTPS origins.');
+    originByHost.set(url.host,url.origin);
+  }
+}
 const routesWithDb = path => path.startsWith('/api/') || path.startsWith('/embed/') || path.startsWith('/p/') || path.startsWith('/auth/');
 
 app.disable('x-powered-by');
 app.use(async (incoming,outgoing)=>{
   try {
-    const url = new URL(canonicalOrigin);
+    const origin = originByHost.get(incoming.headers.host?.toLowerCase()) ?? canonicalOrigin;
+    const url = new URL(origin);
     const path = incoming.originalUrl;
     const split = path.indexOf('?');
     url.pathname = split < 0 ? path : path.slice(0,split);
@@ -35,7 +44,7 @@ app.use(async (incoming,outgoing)=>{
     const method = incoming.method;
     const request = new Request(url,{method,headers,...(!['HEAD','GET'].includes(method) && {body:Readable.toWeb(incoming),duplex:'half'})});
     const response = await worker.fetch(request,{
-      ...process.env, EXAMLINK_ORIGIN:canonicalOrigin,
+      ...process.env, EXAMLINK_ORIGIN:origin,
       EXAMLINK_ENABLE_DEMO:production ? '0' : process.env.EXAMLINK_ENABLE_DEMO,
       DB:routesWithDb(url.pathname) ? await getDatabase() : null,
     },{waitUntil:work=>production ? waitUntil(work) : void work.catch(()=>{})});
