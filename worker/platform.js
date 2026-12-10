@@ -4,6 +4,7 @@ import { fail, first, fixedEqual, hmac, rows, run, secret, sha, throttle, validT
 import { cameraLimit, cameraSummary } from './camera.js';
 import { connectionSummary, detectionSummary, evidenceColumns, grace, settlePartnerPhones, settlePhone, terminationSummary } from './lifecycle.js';
 import { portalLoginAvailable, portalOwner } from './portal-auth.js';
+import { classifyAiSite, customAiDomains } from './ai-sites.js';
 
 export const seatPattern = /^[A-Z0-9][A-Z0-9-]{0,19}$/;
 const qrWindow = 6_000;
@@ -56,15 +57,16 @@ export function publicSession(attempt, now) {
   const connection = connectionSummary({ ...attempt, state }, now);
   const termination = terminationSummary(attempt);
   const camera = cameraSummary({ ...attempt, state }, now);
+  const aiDetections = detectionSummary(attempt);
   return {
     id:attempt.publicId, attemptId:attempt.externalAttempt, examId:attempt.externalExam, examLabel:attempt.examLabel,
     candidateName:attempt.student, seat:attempt.seat, state, companion, phonePlatform:attempt.phonePlatform,
-    phoneLocation:phoneLocation(attempt), connection, termination, chatgpt:detectionSummary(attempt),
+    phoneLocation:phoneLocation(attempt), connection, termination, aiDetections, chatgpt:detectionSummary(attempt,true),
     camera,
     attention:state === 'blocked' ? 'camera_warning_limit' : termination?.reason || attempt.permissionFlag || (state === 'in_progress' && camera.enabled && !camera.ready ? 'camera_unavailable' :
       state === 'in_progress' && companion === 'offline' ? 'connection_lost' : null),
     createdAt:attempt.createdAt, startedAt:attempt.startedAt, completedAt:attempt.submittedAt,
-    latestEventAt:Math.max(attempt.lastAppDetection ?? 0, attempt.lastBrowserDetection ?? 0, termination?.requestedAt ?? 0,
+    latestEventAt:Math.max(aiDetections.lastDetectedAt ?? 0, termination?.requestedAt ?? 0,
       attempt.phoneConnectedAt ?? 0, attempt.lastCameraWarningAt ?? 0, attempt.submittedAt ?? 0) || null,
   };
 }
@@ -153,6 +155,7 @@ async function newSession(req, env, app, body, origin, now) {
   if (!['check_in','android_required'].includes(policy)) fail(400, 'Choose a supported coverage policy.');
   const explicitCamera = Object.hasOwn(body, 'cameraWarningLimit');
   const warningLimit = cameraLimit(explicitCamera ? body.cameraWarningLimit : app.cameraWarningLimit);
+  const domains = JSON.stringify(customAiDomains(body.aiBrowserDomains));
   const candidate = body.candidate;
   const candidateId = string(candidate?.id, 120, 'candidate ID');
   const name = string(candidate?.name, 100, 'candidate name');
@@ -161,13 +164,14 @@ async function newSession(req, env, app, body, origin, now) {
 
   const publicId = secret();
   const token = await desktopToken(env, publicId);
-  await run(db, 'INSERT OR IGNORE INTO attempts(token,pair,nonce,seat,createdAt,expiresAt,publicId,partnerId,externalAttempt,externalExam,externalCandidate,examLabel,hostOrigin,policy,student,phoneVerificationUrl,cameraWarningLimit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    await sha(token), secret(), secret(), seat, now, now + 30 * 60_000, publicId, app.id, attemptId, examId, candidateId, examLabel, originAllowed, policy, name, verificationUrl, warningLimit);
+  await run(db, 'INSERT OR IGNORE INTO attempts(token,pair,nonce,seat,createdAt,expiresAt,publicId,partnerId,externalAttempt,externalExam,externalCandidate,examLabel,hostOrigin,policy,student,phoneVerificationUrl,cameraWarningLimit,aiBrowserDomains) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    await sha(token), secret(), secret(), seat, now, now + 30 * 60_000, publicId, app.id, attemptId, examId, candidateId, examLabel, originAllowed, policy, name, verificationUrl, warningLimit,domains);
   const attempt = await first(db, 'SELECT * FROM attempts WHERE partnerId=? AND externalAttempt=?', app.id, attemptId);
   if (!attempt) fail(503, 'Could not create this session. Retry with the same attempt ID.');
   if (attempt.externalCandidate !== candidateId || attempt.externalExam !== examId || attempt.examLabel !== examLabel ||
       attempt.student !== name || attempt.seat !== seat || attempt.hostOrigin !== originAllowed || attempt.policy !== policy ||
-      attempt.phoneVerificationUrl !== verificationUrl || (explicitCamera && attempt.cameraWarningLimit !== warningLimit)) {
+      attempt.phoneVerificationUrl !== verificationUrl || (explicitCamera && attempt.cameraWarningLimit !== warningLimit) ||
+      (Object.hasOwn(body,'aiBrowserDomains') && (attempt.aiBrowserDomains ?? '[]') !== domains)) {
     fail(409, 'This attempt ID is already assigned to a different session.');
   }
   const state = publicSession(attempt, now);
@@ -180,7 +184,7 @@ export async function partnerApi(req, env, path, body, origin, now) {
   const db = env.DB;
   if (path === '/v1/submission-requests' && req.method === 'GET') {
     await settlePartnerPhones(db,app.id,now);
-    const requested = await rows(db, "SELECT * FROM attempts WHERE partnerId=? AND state='submission_required' ORDER BY terminationAt,publicId LIMIT 100", app.id);
+    const requested = await rows(db, `SELECT a.*,${evidenceColumns} FROM attempts a WHERE a.partnerId=? AND a.state='submission_required' ORDER BY a.terminationAt,a.publicId LIMIT 100`, app.id);
     return { requests:requested.map(attempt => publicSession(attempt,now)) };
   }
   const [, id, action] = sessionPath.exec(path) || [];
@@ -210,17 +214,17 @@ export async function partnerApi(req, env, path, body, origin, now) {
   }
   if (action === 'browser-detections' && req.method === 'POST') {
     const eventId = string(body.eventId,120,'event ID');
-    if (!['chatgpt.com','chat.openai.com'].includes(body.hostname)) fail(400, 'Send only a verified top-level ChatGPT domain.');
-    if (await first(db,'SELECT eventId FROM browser_chatgpt_events WHERE attempt=? AND eventId=?', attempt.token,eventId)) {
-      return { accepted:true,...publicSession(attempt,now) };
+    const {host,tool,reason} = classifyAiSite(body.hostname,JSON.parse(attempt.aiBrowserDomains ?? '[]'));
+    if (attempt.state === 'in_progress') {
+      await db.batch([
+        db.prepare("INSERT OR IGNORE INTO browser_chatgpt_events(attempt,eventId,openedAt,hostname,tool) SELECT token,?,?,?,? FROM attempts WHERE token=? AND state='in_progress'").bind(eventId,now,host,tool,attempt.token),
+        db.prepare("UPDATE attempts SET state='submission_required',terminationReason=?,terminationAt=?,ready=0 WHERE token=? AND state='in_progress' AND EXISTS(SELECT 1 FROM browser_chatgpt_events WHERE attempt=attempts.token AND eventId=? AND hostname=?)").bind(reason,now,attempt.token,eventId,host),
+      ]);
     }
-    if (attempt.state !== 'in_progress') fail(409, 'This session is no longer collecting browser detections.');
-    await db.batch([
-      db.prepare("INSERT OR IGNORE INTO browser_chatgpt_events(attempt,eventId,openedAt) SELECT token,?,? FROM attempts WHERE token=? AND state='in_progress'").bind(eventId,now,attempt.token),
-      db.prepare("UPDATE attempts SET state='submission_required',terminationReason='chatgpt_website_opened',terminationAt=?,ready=0 WHERE token=? AND state='in_progress' AND EXISTS(SELECT 1 FROM browser_chatgpt_events WHERE attempt=attempts.token AND eventId=?)").bind(now,attempt.token,eventId),
-    ]);
+    const event = await first(db,'SELECT hostname,tool FROM browser_chatgpt_events WHERE attempt=? AND eventId=?',attempt.token,eventId);
+    if (!event) fail(409, 'The exam is no longer collecting browser detections.');
+    if (event.tool !== tool || (event.hostname != null && event.hostname !== host)) fail(409,'This event ID already belongs to another AI website.');
     const latest = await first(db,`SELECT a.*,${evidenceColumns} FROM attempts a WHERE token=?`,attempt.token);
-    if (latest.terminationReason !== 'chatgpt_website_opened') fail(409, 'The exam ended before this browser detection.');
     return {accepted:true,...publicSession(latest,now)};
   }
   if (action === 'cancel' && req.method === 'POST') {
@@ -230,7 +234,7 @@ export async function partnerApi(req, env, path, body, origin, now) {
   }
   if (!action && req.method === 'GET') {
     const events = await rows(db, "SELECT openedAt AS at,'chatgpt_app_opened' AS type FROM chatgpt_events WHERE attempt=? ORDER BY openedAt DESC LIMIT 100", attempt.token);
-    events.push(...await rows(db, "SELECT openedAt AS at,'chatgpt_website_opened' AS type FROM browser_chatgpt_events WHERE attempt=? ORDER BY openedAt DESC LIMIT 100", attempt.token));
+    events.push(...await rows(db, "SELECT openedAt AS at,CASE WHEN tool='ChatGPT' THEN 'chatgpt_website_opened' ELSE 'ai_website_opened' END AS type,tool,hostname FROM browser_chatgpt_events WHERE attempt=? ORDER BY openedAt DESC LIMIT 100", attempt.token));
     events.push(...await rows(db, "SELECT at,'camera_phone_warning' AS type,warningNumber FROM camera_warnings WHERE attempt=? ORDER BY at DESC LIMIT 10", attempt.token));
     if (attempt.permissionFlag) events.push({ at:attempt.permissionAt, type:attempt.permissionFlag });
     if (attempt.checkedInAt) events.push({at:attempt.checkedInAt,type:'phone_checked_in'});

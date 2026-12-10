@@ -38,14 +38,21 @@ export function terminationSummary(attempt) {
     submissionId:attempt.hostSubmissionId ?? null, status:attempt.state === 'submitted' ? 'confirmed' : 'requested' };
 }
 
-export const evidenceColumns = `(SELECT COUNT(*) FROM chatgpt_events WHERE attempt=a.token) +
-  (SELECT COUNT(*) FROM browser_chatgpt_events WHERE attempt=a.token) AS detectionCount,
+export const evidenceColumns = `(SELECT COUNT(*) FROM chatgpt_events WHERE attempt=a.token) AS appDetectionCount,
+  (SELECT COUNT(*) FROM browser_chatgpt_events WHERE attempt=a.token) AS browserDetectionCount,
+  (SELECT COUNT(*) FROM browser_chatgpt_events WHERE attempt=a.token AND tool='ChatGPT') AS chatgptBrowserCount,
   (SELECT MAX(openedAt) FROM chatgpt_events WHERE attempt=a.token) AS lastAppDetection,
-  (SELECT MAX(openedAt) FROM browser_chatgpt_events WHERE attempt=a.token) AS lastBrowserDetection`;
+  (SELECT MAX(openedAt) FROM browser_chatgpt_events WHERE attempt=a.token AND tool='ChatGPT') AS lastChatgptBrowserDetection,
+  (SELECT json_object('at',openedAt,'tool',tool,'hostname',hostname) FROM browser_chatgpt_events WHERE attempt=a.token ORDER BY openedAt DESC,eventId DESC LIMIT 1) AS latestBrowserEvent`;
 
-export function detectionSummary(attempt) {
-  const app = attempt.lastAppDetection, browser = attempt.lastBrowserDetection;
-  const lastDetectedAt = Math.max(app ?? 0, browser ?? 0) || null;
-  return { count:attempt.detectionCount ?? 0, lastDetectedAt,
-    lastSource:lastDetectedAt == null ? null : lastDetectedAt === browser ? 'managed_browser' : 'android_app' };
+export function detectionSummary(attempt, chatgptOnly = false) {
+  const app = attempt.lastAppDetection;
+  const browser = chatgptOnly ? {at:attempt.lastChatgptBrowserDetection,tool:'ChatGPT'} : JSON.parse(attempt.latestBrowserEvent ?? 'null');
+  const browserLast = browser?.at != null && browser.at >= (app ?? 0);
+  const lastDetectedAt = browserLast ? browser.at : app ?? null;
+  const count = (attempt.appDetectionCount ?? 0) + ((chatgptOnly ? attempt.chatgptBrowserCount : attempt.browserDetectionCount) ?? 0);
+  const lastSource = lastDetectedAt == null ? null : browserLast ? 'managed_browser' : 'android_app';
+  const detection = { count,lastDetectedAt,lastSource };
+  return chatgptOnly ? detection : { ...detection,lastTool:browserLast ? browser.tool : app != null ? 'ChatGPT' : null,
+    lastHostname:browserLast ? browser.hostname : null };
 }

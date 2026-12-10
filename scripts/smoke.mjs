@@ -26,9 +26,9 @@ const status=id=>api('/v1/sessions/'+id,{token:key}).then(result=>result.data);
 const complete=(id,body={},expected=200)=>api('/v1/sessions/'+id+'/complete',{token:key,body,status:expected}).then(result=>result.data);
 const pending=()=>api('/v1/submission-requests',{token:key}).then(result=>result.data.requests);
 
-async function active(seat) {
+async function active(seat, aiBrowserDomains) {
   const {data:session}=await api('/v1/sessions',{token:key,body:{attemptId:seat,examId:'load',examLabel:'Portal integration test',origin:host,
-    candidate:{id:seat,name:'Synthetic '+seat,seat}}});
+    candidate:{id:seat,name:'Synthetic '+seat,seat},aiBrowserDomains}});
   const desktop=new URL(session.embedUrl).hash.slice(1);
   let scan;
   for(let count=0;count<3;count++){
@@ -107,8 +107,30 @@ assert.equal((await complete(silent.id,{submissionId:'host-timeout'})).terminati
 const {data:overview}=await api('/developer/apps/'+app.app.id+'/sessions',{cookie:owner});
 assert.equal(overview.sessions.length,4);
 assert.equal(overview.sessions.filter(row=>row.termination?.status==='confirmed').length,4);
+
+for (const [seat,hostname,tool,domains] of [
+  ['GEMINI','gemini.google.com','Gemini',undefined],
+  ['CUSTOM','assistant.example.edu','assistant.example.edu',['assistant.example.edu']],
+]) {
+  const session=await active(seat,domains);
+  const endpoint='/v1/sessions/'+session.id+'/browser-detections';
+  const eventId='ai-'+seat;
+  await api(endpoint,{token:key,body:{eventId,hostname:hostname+'.evil.test'},status:400});
+  const first=await api(endpoint,{token:key,body:{eventId,hostname}});
+  const retry=await api(endpoint,{token:key,body:{eventId,hostname}});
+  assert.deepEqual(retry.data.aiDetections,first.data.aiDetections);
+  await api(endpoint,{token:key,body:{eventId,hostname:'claude.ai'},status:409});
+  const detected=await status(session.id);
+  assert.equal(detected.termination.reason,'ai_website_opened');
+  assert.equal(detected.chatgpt.count,0);
+  assert.deepEqual([detected.aiDetections.count,detected.aiDetections.lastTool,detected.aiDetections.lastHostname],[1,tool,hostname]);
+  assert(detected.events.some(event=>event.type==='ai_website_opened'&&event.hostname===hostname));
+  await complete(session.id,{submissionId:'host-'+seat});
+}
+const {data:aiOverview}=await api('/developer/apps/'+app.app.id+'/sessions',{cookie:owner});
+assert.equal(aiOverview.sessions.filter(row=>row.aiDetections.count>0).length,4);
 await api('/developer/logout',{cookie:owner,body:{}});
 assert.equal((await api('/developer',{cookie:owner})).data.signedIn,false);
 const login=(await api('/developer/login',{body:credentials})).cookie;
 assert.equal((await api('/developer',{cookie:login})).data.signedIn,true);
-console.log('PASS portal login, Android gate, explicit stop, missed heartbeat, app and managed-browser flags, host receipt and dashboard.');
+console.log('PASS portal login, phone lifecycle, legacy ChatGPT and additional AI reports, host receipts and dashboard.');
