@@ -37,6 +37,7 @@
     notification_permission_revoked: 'Android notification permission was removed',
     chatgpt_app_opened: 'ChatGPT was opened on the paired Android phone',
     chatgpt_website_opened: 'A managed browser reported navigation to ChatGPT',
+    ai_website_opened: 'A managed browser reported navigation to an AI tool',
   };
   const dateTime = value => {
     if (!value) return '—';
@@ -129,13 +130,14 @@
         <td>${escape(locationLabel(row.phoneLocation))}</td>
       </tr>`;
     }).join('');
-    const detected = sessions.filter(row => row.chatgpt?.count > 0).sort(
-      (left, right) => new Date(right.chatgpt.lastDetectedAt || 0) - new Date(left.chatgpt.lastDetectedAt || 0));
+    const detected = sessions.filter(row => row.aiDetections?.count > 0).sort(
+      (left, right) => right.aiDetections.lastDetectedAt - left.aiDetections.lastDetectedAt);
     const detections = detected.map(row => {
-      const source = { android_app: 'Android app', managed_browser: 'Managed browser' }[row.chatgpt.lastSource] || '—';
+      const detection = row.aiDetections;
+      const source = { android_app: 'Android app', managed_browser: 'Managed browser' }[detection.lastSource] || '—';
       return `<tr><td><strong>${escape(row.candidateName || '—')}</strong><div class="field-help">${escape(row.examLabel)}</div></td>
-        <td>${escape(row.seat || '—')}</td><td>${escape(source)}</td>
-        <td>${escape(dateTime(row.chatgpt.lastDetectedAt))}</td><td>${escape(row.chatgpt.count)}</td>
+        <td>${escape(row.seat || '—')}</td><td><strong>${escape(detection.lastTool || '—')}</strong><div class="field-help">${escape(detection.lastHostname || '')}</div></td><td>${escape(source)}</td>
+        <td>${escape(dateTime(detection.lastDetectedAt))}</td><td>${escape(detection.count)}</td>
         <td>${terminationBadge(row.termination)}</td><td>${escape(dateTime(row.termination?.confirmedAt))}</td></tr>`;
     }).join('');
     return `${rows ? `<p class="field-help">Times use your device’s time zone. Scroll to see all columns.</p>
@@ -148,12 +150,12 @@
         </tr></thead><tbody>${rows}</tbody></table>
       </div>` : '<p class="muted">No sessions have been created for this app.</p>'}
       <section class="portal-detections" aria-labelledby="detections-heading">
-        <h3 id="detections-heading">ChatGPT detected</h3>
+        <h3 id="detections-heading">AI tool detections</h3>
         ${detections ? `<p class="field-help">Latest reported detection for each candidate.</p>
-        <div class="table-wrap portal-table" role="region" tabindex="0" aria-label="ChatGPT detections"><table>
-          <thead><tr><th scope="col">Candidate</th><th scope="col">Seat</th><th scope="col">Source</th><th scope="col">Detected at</th><th scope="col">Detections</th><th scope="col">Submission</th><th scope="col">Confirmed at</th></tr></thead>
+        <div class="table-wrap portal-table" role="region" tabindex="0" aria-label="AI tool detections"><table>
+          <thead><tr><th scope="col">Candidate</th><th scope="col">Seat</th><th scope="col">AI tool</th><th scope="col">Source</th><th scope="col">Detected at</th><th scope="col">Detections</th><th scope="col">Submission</th><th scope="col">Confirmed at</th></tr></thead>
           <tbody>${detections}</tbody>
-        </table></div>` : '<p class="muted">No ChatGPT detections reported for this app.</p>'}
+        </table></div>` : '<p class="muted">No AI tool detections reported for this app.</p>'}
       </section>`;
   }
 
@@ -1196,7 +1198,7 @@ const { id, embedUrl } = await response.json();`;
           <p>For camera-enabled sessions, the SDK delegates camera access to the iframe. Manual embeds need <code class="inline-code">allow="camera"</code>. If your site sends a <code class="inline-code">Permissions-Policy</code> header, allow camera access for the ExamLink origin, for example <code class="inline-code">${escape(`camera=(self "${endpoint}")`)}</code>. The candidate grants access in their browser. ExamLink does not upload webcam frames.</p>
           <p>If a candidate needs to rescan after claiming the QR on the wrong device, cancel the unstarted session with <code class="inline-code">POST /api/v1/sessions/:id/cancel</code>. Create a replacement with a new attempt ID.</p></div></li>
         <li><div><h3>Save answers and acknowledge submission</h3><p>Use <code class="inline-code">onSubmitRequired</code> to notify your exam backend promptly. Your backend should also poll <code class="inline-code">GET /api/v1/submission-requests</code> so it receives requests even when the candidate closes the page or loses the desktop connection.</p><p>Authenticate these calls with your API key. Verify the pending request and reason with <code class="inline-code">GET /api/v1/sessions/:id</code>. Save the current answers and close the attempt on your platform. Then send <code class="inline-code">POST /api/v1/sessions/:id/complete</code> with <code class="inline-code">{submissionId}</code>, using the receipt ID for the submission your backend saved. Call the completion endpoint after a normal submission, too.</p></div></li>
-        <li><div><h3>Report verified browser detections</h3><p>The paired Android companion reports the official ChatGPT app opening. Website detection requires a campus-managed browser integration. For a verified top-level visit, your backend can send <code class="inline-code">POST /api/v1/sessions/:id/browser-detections</code> with its API key and <code class="inline-code">{eventId, hostname: 'chatgpt.com'}</code>. The API also accepts <code class="inline-code">chat.openai.com</code>.</p></div></li>
+        <li><div><h3>Report verified AI website visits</h3><p>The paired Android companion reports the official ChatGPT app opening. Website detection requires a managed browser integration. For a verified top-level visit, send <code class="inline-code">POST /api/v1/sessions/:id/browser-detections</code> from your backend with its API key and <code class="inline-code">{eventId, hostname: 'gemini.google.com'}</code>. Add exam-specific AI hostnames in <code class="inline-code">aiBrowserDomains</code> when creating a session.</p></div></li>
         <li><div><h3>Handle camera blocking</h3><p>Use <code class="inline-code">onBlocked</code> to notify your exam backend. Verify the <code class="inline-code">blocked</code> state with <code class="inline-code">GET /api/v1/sessions/:id</code>, then stop the attempt and show your review instructions. The blocked event is separate from the submission callback. If the camera is unavailable during the exam, the session reports <code class="inline-code">camera_unavailable</code> for your platform to pause or review.</p></div></li>
       </ol>
     </section>`;
