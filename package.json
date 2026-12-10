@@ -1,0 +1,20 @@
+{
+  "name": "examlink",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "validate": "node scripts/validate-artifact.mjs"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@vercel/functions": "^3.13.0",
+    "esbuild": "^0.25.10",
+    "express": "^5.3.0",
+    "jose": "^6.1.0",
+    "qrcode": "^1.5.4"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}

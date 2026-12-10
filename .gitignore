@@ -1,0 +1,13 @@
+dist/
+site.tar.gz
+worker/generated-assets.mjs
+server/generated-migrations.mjs
+node_modules/
+.vercel/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.jks
+*.keystore
